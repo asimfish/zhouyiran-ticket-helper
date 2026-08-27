@@ -1,0 +1,4 @@
+# 本工具只用 Python 标准库，无需安装任何第三方依赖。
+# 要求：Python >= 3.9（macOS 自带的 python3 即可）
+#
+#   python3 ticket_helper.py --help
