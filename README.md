@@ -7,8 +7,10 @@
 | 组件 | 入口 | 功能 |
 |---|---|---|
 | 开售准备工具 | `ticket_helper.py` | 网络校时、倒计时、公开信息监控、账号自检、票档决策卡 |
+| 作业演示控制台 | `testbed/demo_dashboard.py` | 一键启动高保真移动 Mock、坐标 Agent、实时轨迹与截图 |
 | Mock 票务服务 | `testbed/mock_ticketing/server.py` | 定时开售、库存原子占用、排队、挑战校验、订单与付款超时回流 |
-| GUI agent | `testbed/gui_agent/agent.py` | 页面感知、票档优先级决策、像素坐标点击、挑战页处理 |
+| 旧 benchmark Agent | `testbed/gui_agent/agent.py` | 仅供仓库本地仿真实验；强制精确 loopback 与零外联 |
+| 安全坐标 Agent | `testbed/gui_agent/coords.py` | 仅操作本轮签名 localhost 页面，完成固定坐标购票演示 |
 | Benchmark | `testbed/bench/` | 感知模式对照、并发竞争、仿真层消融和分位测量 |
 | 连续训练模式 | `server.py --train` | 音频倒计时、成绩卡、分位统计和自动重开 |
 
@@ -39,6 +41,47 @@ python3 ticket_helper.py monitor
 
 命令行工具负责时间、信息和通知，不包含浏览器点击或交易接口。
 
+## 作业一键演示
+
+首次运行前由使用者安装演示依赖和 Chromium：
+
+```bash
+python3 -m pip install -r requirements-demo.txt
+python3 -m playwright install chromium
+```
+
+默认命令会打开本地控制台，并为每一轮创建独立的 Mock 服务和可见 Chromium：
+
+```bash
+python3 testbed/demo_dashboard.py
+```
+
+在控制台配置开售倒计时、三个票档的本地库存和优先级，点击“**一键运行坐标演示**”。系统会自动：
+
+1. 等待本地开售；
+2. 按固定像素坐标进入选票页；
+3. 在 VIP 售罄时回退到前排或后排；
+4. 选择虚构观演人并同意本地条款；
+5. 幂等提交 Mock 订单；
+6. 实时展示状态、点击轨迹和四张关键截图。
+
+无界面测试模式：
+
+```bash
+python3 testbed/demo_dashboard.py --headless-agent --no-open
+```
+
+每轮证据写入 `testbed/artifacts/demo_runs/<run_id>/`。`trace.jsonl` 不包含原始 capability、签名密钥或提交 token；截图带 SHA-256 摘要，Dashboard 校验后才显示。
+
+`success` 仅表示“本地库存预占成功、Mock 订单已提交”，不表示真实购票或付款成功。
+
+### 双轨作业边界
+
+- 真实信息轨：`ticket_helper.py` 只做公开信息监控、网络校时、倒计时和人工确认提醒。
+- 自动化展示轨：完整点击和提交只在仓库自建的 `127.0.0.1` Mock 页面运行。
+- 不包含真实平台登录、验证码处理、风控规避、排队绕过、真实订单或付款连接器。
+- 坐标 Agent 遇到挑战页会以 `needs-human` 停止。
+
 ## 本地仿真系统
 
 启动基础靶场和 GUI agent：
@@ -68,6 +111,8 @@ python3 testbed/mock_ticketing/server.py \
 - 滑块、点选和随机挑战类型
 
 GUI agent 支持 `vision-naive`、`vision`、`screencast`、`dom` 和 `human` 五种感知模式。动作层统一使用 `page.mouse`，便于隔离感知开销。
+
+该旧 Agent 只用于复现既有 benchmark，不是作业演示入口；它现在同样拒绝非 `127.0.0.1` base、环境代理、跨 origin 请求和重定向。作业演示使用带页面 HMAC 与严格 trace 的 `coords.py`。
 
 ## 连续训练模式
 
@@ -102,21 +147,26 @@ python3 testbed/mock_ticketing/server.py --train --crowd 3000
 ## 测试
 
 ```bash
+python3 testbed/demo_test.py
+python3 testbed/demo_test.py --section e2e
 python3 testbed/mock_ticketing/smoke_test.py
 python3 testbed/mock_ticketing/realism_test.py
 python3 testbed/mock_ticketing/trainer_test.py
 python3 testbed/bench/run_realistic.py --trials 3
 ```
 
-当前自动验收共 69 项断言：
+当前新增演示验收共 174 项断言，覆盖配置、幂等提交、HTTP、坐标安全、Dashboard 和真实浏览器 E2E。原有仿真回归共 69 项：
 
 - 基础机制：14 项
 - 仿真层：33 项
 - 连续训练模式：22 项
 
+新旧串行回归合计 243 项断言。
+
 ## 实现范围
 
 - Mock 服务监听 `127.0.0.1`，GUI agent 默认连接 `http://127.0.0.1:8899`。
+- 新坐标 Agent 只接受 Dashboard 本轮生成并签名的精确 `http://127.0.0.1:<port>` origin；HTTP、WebSocket、WebRTC、重定向和弹窗均有本地边界。
 - GUI agent 的颜色、页面类型、路由和挑战识别均针对仓库内 Mock 页面实现。
 - 仓库中没有外部票务平台的页面适配器、选择器、登录流程或交易连接器。
 

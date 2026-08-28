@@ -15,7 +15,8 @@
 |---|---|---|
 | 靶场 | `mock_ticketing/server.py` | 定时开售、多票档限量、滑块挑战、付款超时回流、**行为风控层(可开关)**、`/api/*` 权威 ground truth |
 | 靶场自检 | `mock_ticketing/smoke_test.py` | 14 项断言,验证靶场机制本身没坏 |
-| GUI agent | `gui_agent/agent.py` | 感知→决策→点击闭环,票档优先级回退,4 种感知模式 |
+| 旧 benchmark Agent | `gui_agent/agent.py` | 仅供本地感知模式实验；拒绝非 loopback 与跨 origin 网络 |
+| 作业控制台 | `demo_dashboard.py` | 高保真移动页面、签名坐标 Agent、SSE 轨迹与截图的一键演示 |
 | Benchmark | `bench/run_bench.py` | 模式对照 + 竞争回退 + **风控对照** 三组实验 |
 | **真人训练器** | `server.py --train` | 把靶场调转枪口给人练:踩点提示音 + 成绩卡 + 人群分位。22 项断言 `mock_ticketing/trainer_test.py` |
 
@@ -34,6 +35,23 @@
 靶场给每个可交互元素分配了**唯一纯色**(VIP 红 / 前排蓝 / 后排绿 / 灰=不可点 / 滑块解锁后青 / 确认键激活后紫),让像素识别可判定、可复现。
 
 ## 跑起来
+
+### 高保真作业演示
+
+```bash
+python3 testbed/demo_dashboard.py
+```
+
+控制台只监听 `127.0.0.1`。每轮使用随机 Mock 端口、独立请求 capability、独立页面签名密钥和全新库存；默认打开可见 Chromium。测试环境可使用：
+
+```bash
+python3 testbed/demo_dashboard.py --headless-agent --no-open
+python3 testbed/demo_test.py --section e2e
+```
+
+坐标 Agent 固定使用 `390×844 / DPR 1`，每次点击前校验页面 HMAC、运行 ID、视口、滚动位置、元素几何和命中目标。它不兼容也不会连接真实票务网页。
+
+### 原有仿真与 benchmark
 
 ```bash
 cd /Users/liyufeng/Desktop/research/zhouyiran_ticket_helper

@@ -20,15 +20,25 @@ import argparse
 import base64
 import io
 import json
+import os
 import random
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 
 import numpy as np
 from PIL import Image
 from playwright.sync_api import sync_playwright
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TESTBED = os.path.dirname(HERE)
+if TESTBED not in sys.path:
+    sys.path.insert(0, TESTBED)
+
+from gui_agent.coords import BrowserGuard  # noqa: E402
+from mock_ticketing.demo_profile import validate_mock_origin  # noqa: E402
 
 TIER_COLORS = {"vip": "#dc2626", "front": "#2563eb", "back": "#16a34a"}
 DISABLED_COLOR = "#9ca3af"     # 未开售 / 已售罄
@@ -381,12 +391,31 @@ class Perception:
         return find_color_centroid(img, hex_color, min_px=min_px)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "legacy local agent 禁止重定向",
+            headers,
+            fp,
+        )
+
+
+def _direct_opener():
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+    )
+
+
 def sync_clock(base):
     """跟靶场服务端对表，拿 offset = 服务端 - 本地（秒）。"""
     offs = []
+    opener = _direct_opener()
     for _ in range(5):
         t0 = time.time()
-        with urllib.request.urlopen(base + "/api/time", timeout=5) as r:
+        with opener.open(base + "/api/time", timeout=5) as r:
             t1 = time.time()
             srv = json.loads(r.read().decode())["t"] / 1000.0
         offs.append(srv - (t0 + (t1 - t0) / 2))
@@ -395,7 +424,7 @@ def sync_clock(base):
 
 
 def server_state(base):
-    with urllib.request.urlopen(base + "/api/state", timeout=5) as r:
+    with _direct_opener().open(base + "/api/state", timeout=5) as r:
         return json.loads(r.read().decode())
 
 
@@ -551,7 +580,7 @@ def read_outcome(page):
 
 
 def run(args):
-    base = args.base.rstrip("/")
+    base = validate_mock_origin(args.base.rstrip("/"))
     priority = [t.strip() for t in args.tiers.split(",") if t.strip()]
     slow = args.mode == "human"
     reaction = (args.reaction_ms / 1000.0) if args.mode == "human" else 0.0
@@ -562,11 +591,27 @@ def run(args):
 
     rec = {"mode": args.mode, "priority": priority, "stages_ms": {}}
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not args.headed)
-        page = browser.new_page(viewport={"width": 900, "height": 460},
-                                device_scale_factor=1)
+    with BrowserGuard(base) as network_guard, sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=not args.headed,
+            args=[
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                "--proxy-bypass-list=<-loopback>",
+                "--disable-background-networking",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ],
+        )
+        context = browser.new_context(
+            viewport={"width": 900, "height": 460},
+            device_scale_factor=1,
+            proxy={"server": network_guard.proxy_url, "bypass": ""},
+            service_workers="block",
+            accept_downloads=False,
+        )
+        page = context.new_page()
+        network_guard.install(context, page)
         page.goto(base + "/")
+        network_guard.check()
         per = Perception(page, args.mode)
 
         # ── 开售前预热：先标定按钮位置，别把这笔开销算进检测延迟 ──────
@@ -600,6 +645,7 @@ def run(args):
 
         if not seen:
             rec.update(outcome="fail", reason="未在超时内检测到可购买票档")
+            network_guard.check()
             browser.close()
             return rec
 
@@ -691,6 +737,7 @@ def run(args):
             "cast_frames": per._cast_frames,
             "stale_fallbacks": per._stale_fallbacks,
         }
+        network_guard.check()
         browser.close()
     return rec
 

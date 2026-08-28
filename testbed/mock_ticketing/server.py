@@ -15,10 +15,12 @@
 
 import argparse
 import html
+import hmac
 import json
 import math
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -26,9 +28,27 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+TESTBED = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, TESTBED)
 from realism import (FP_JS, FP_THRESHOLD, Crowd, Layout, Network, Queue,  # noqa: E402
                      choose_captcha, score_fingerprint, score_pick)
+from mock_ticketing.demo_flow import DemoFlowError, DemoSubmissionStore  # noqa: E402
+from mock_ticketing.demo_profile import (  # noqa: E402
+    CAPABILITY_ENV,
+    SIGNING_KEY_ENV,
+    TIERS as DEMO_TIERS,
+    UI_VERSION,
+    sign_page,
+)
+from mock_ticketing.mobile_ui import (  # noqa: E402
+    render_challenge as render_demo_challenge,
+    render_confirm,
+    render_event,
+    render_result as render_demo_result,
+    render_select,
+)
 
 # 每个票档一个高辨识度的纯色，供视觉 agent 做像素级识别
 TIERS = {
@@ -621,6 +641,18 @@ class Handler(BaseHTTPRequestHandler):
     state: State = None
     net: Network = None
     layout: Layout = None
+    demo = False
+    demo_run_id = ""
+    demo_capability = ""
+    demo_signing_key = ""
+    demo_origin = ""
+    demo_store: DemoSubmissionStore = None
+    demo_sessions = {}
+    demo_session_lock = threading.Lock()
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(2)
 
     def log_message(self, *a):
         pass  # 静音，避免污染 bench 输出
@@ -633,10 +665,35 @@ class Handler(BaseHTTPRequestHandler):
     def _sid(self):
         """用 cookie 标识一个浏览器会话 = 一个「账号/实名身份」。"""
         raw = self.headers.get("Cookie", "") or ""
+        supplied = ""
         for part in raw.split(";"):
             k, _, v = part.strip().partition("=")
             if k == "sid" and v:
-                return v, False
+                supplied = v
+                break
+        if self.demo:
+            now = time.monotonic()
+            with self.demo_session_lock:
+                expired = [
+                    sid for sid, expires in self.demo_sessions.items()
+                    if expires <= now
+                ]
+                for sid in expired:
+                    del self.demo_sessions[sid]
+                if supplied in self.demo_sessions:
+                    self.demo_sessions[supplied] = now + 600
+                    return supplied, False
+                if len(self.demo_sessions) >= 4096:
+                    oldest = min(
+                        self.demo_sessions,
+                        key=self.demo_sessions.get,
+                    )
+                    del self.demo_sessions[oldest]
+                sid = uuid.uuid4().hex[:16]
+                self.demo_sessions[sid] = now + 600
+                return sid, True
+        if supplied:
+            return supplied, False
         return uuid.uuid4().hex[:16], True
 
     def _delay(self):
@@ -652,17 +709,146 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if self.demo:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'unsafe-inline'; "
+                "script-src 'unsafe-inline'; connect-src 'self'; "
+                "img-src 'self' data:; frame-ancestors 'none'; "
+                "base-uri 'none'; form-action 'self'",
+            )
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
         if sid:
-            self.send_header("Set-Cookie", f"sid={sid}; Path=/")
+            self.send_header(
+                "Set-Cookie",
+                f"sid={sid}; Path=/; HttpOnly; SameSite=Strict",
+            )
         self.end_headers()
         self.wfile.write(raw)
 
     def _json(self, obj, code=200, sid=None):
-        self._send(json.dumps(obj), "application/json; charset=utf-8", code, sid=sid)
+        self._send(
+            json.dumps(obj),
+            "application/json; charset=utf-8",
+            code,
+            sid=sid,
+        )
+
+    def _demo_capability_ok(self):
+        supplied = self.headers.get("X-Demo-Capability", "")
+        return bool(supplied) and hmac.compare_digest(
+            str(supplied),
+            self.demo_capability,
+        )
+
+    def _demo_guard(self, side_effect=False):
+        if self.headers.get("Host", "") != urlparse(self.demo_origin).netloc:
+            self._json({"error": "invalid_host"}, 403)
+            return False
+        if not self._demo_capability_ok():
+            self._json({"error": "invalid_capability"}, 403)
+            return False
+        if side_effect:
+            if self.headers.get("Origin", "") != self.demo_origin:
+                self._json({"error": "invalid_origin"}, 403)
+                return False
+            ctype = self.headers.get("Content-Type", "").split(";", 1)[0]
+            if ctype.strip().lower() != "application/json":
+                self._json({"error": "json_required"}, 415)
+                return False
+        return True
+
+    def _demo_meta(self, path, sid, page_kind):
+        return {
+            "run_id": self.demo_run_id,
+            "session_id": sid,
+            "path": path,
+            "page_kind": page_kind,
+            "signature": sign_page(
+                self.demo_signing_key,
+                self.demo_run_id,
+                UI_VERSION,
+                path,
+                sid,
+            ),
+        }
 
     def do_POST(self):
         u = urlparse(self.path)
-        sid, fresh = self._sid()
+        if self.demo:
+            if not u.path.startswith("/api/demo/"):
+                return self._json({"error": "demo_route_only"}, 404)
+            if not self._demo_guard(side_effect=True):
+                return
+            sid, fresh = self._sid()
+            try:
+                n = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                return self._json({"error": "invalid_content_length"}, 400)
+            if n < 0 or n > 16 * 1024:
+                return self._json({"error": "request_too_large"}, 413)
+            try:
+                body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return self._json({"error": "invalid_json"}, 400)
+            if not isinstance(body, dict):
+                return self._json({"error": "json_object_required"}, 400)
+            if not self._delay():
+                return
+            if body.get("run_id") != self.demo_run_id:
+                return self._json({"error": "run_conflict"}, 409)
+            try:
+                if u.path == "/api/demo/prepare":
+                    prepared = self.demo_store.prepare(
+                        run_id=body.get("run_id"),
+                        session_id=sid,
+                        tier=body.get("tier"),
+                        attendee_id=body.get("attendee_id"),
+                        quantity=body.get("quantity"),
+                        terms_accepted=body.get("terms_accepted"),
+                    )
+                    return self._json(
+                        prepared,
+                        201,
+                        sid=sid if fresh else None,
+                    )
+                if u.path == "/api/demo/submit":
+                    def reserve(tier, session_id):
+                        state_token = self.state.issue_token()
+                        result = self.state.try_reserve(
+                            tier,
+                            state_token,
+                            sid=session_id,
+                        )
+                        if not result[0]:
+                            with self.state.lock:
+                                self.state.tokens.discard(state_token)
+                        return result
+
+                    result, created = self.demo_store.submit(
+                        run_id=body.get("run_id"),
+                        session_id=sid,
+                        submission_id=body.get("submission_id"),
+                        token=body.get("token"),
+                        reserve=reserve,
+                    )
+                    code = 201 if created and result["state"] == "succeeded" else 200
+                    if created and result["state"] == "failed":
+                        code = 409
+                    return self._json(
+                        result,
+                        code,
+                        sid=sid if fresh else None,
+                    )
+            except DemoFlowError as exc:
+                return self._json(
+                    {"error": exc.code, "message": exc.message},
+                    exc.status,
+                )
+            return self._json({"error": "404"}, 404)
+
+        sid, _ = self._sid()
         n = int(self.headers.get("Content-Length", 0) or 0)
         try:
             body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
@@ -682,12 +868,100 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         st = self.state
+
+        if self.demo:
+            if not self._demo_guard():
+                return
+            sid, fresh = self._sid()
+            setck = sid if fresh else None
+            if not self._delay():
+                return
+            if u.path == "/api/reset":
+                return self._json({"error": "method_not_allowed"}, 405)
+            if u.path == "/":
+                meta = self._demo_meta("/", sid, "detail")
+                return self._send(
+                    render_event(st.snapshot(), meta),
+                    sid=setck,
+                )
+            if u.path == "/api/time":
+                return self._json({"t": int(time.time() * 1000)}, sid=setck)
+            if u.path == "/api/state":
+                return self._json(st.snapshot(), sid=setck)
+            if u.path == "/api/orders":
+                return self._json(st.orders_dump(), sid=setck)
+            if u.path == "/api/demo/meta":
+                meta = self._demo_meta(u.path, sid, "meta")
+                return self._json(
+                    {
+                        "ui_version": UI_VERSION,
+                        "run_id": self.demo_run_id,
+                        "origin": self.demo_origin,
+                        "session_id": sid,
+                        "signature": meta["signature"],
+                    },
+                    sid=setck,
+                )
+            if u.path.startswith("/api/demo/submissions/"):
+                submission_id = u.path.rsplit("/", 1)[-1]
+                try:
+                    record = self.demo_store.get(submission_id)
+                except DemoFlowError as exc:
+                    return self._json(
+                        {"error": exc.code, "message": exc.message},
+                        exc.status,
+                    )
+                if record["session_id"] != sid:
+                    return self._json({"error": "not_found"}, 404)
+                return self._json(record, sid=setck)
+            if u.path == "/demo/event":
+                meta = self._demo_meta(u.path, sid, "detail")
+                return self._send(
+                    render_event(st.snapshot(), meta),
+                    sid=setck,
+                )
+            if u.path == "/demo/select":
+                meta = self._demo_meta(u.path, sid, "select")
+                return self._send(
+                    render_select(st.snapshot(), meta),
+                    sid=setck,
+                )
+            if u.path == "/demo/confirm":
+                tier = q.get("tier", [""])[0]
+                if tier not in DEMO_TIERS:
+                    return self._json({"error": "invalid_tier"}, 400)
+                signed_target = f"{u.path}?tier={tier}"
+                meta = self._demo_meta(signed_target, sid, "confirm")
+                return self._send(
+                    render_confirm(st.snapshot(), meta, tier),
+                    sid=setck,
+                )
+            if u.path == "/demo/result":
+                submission_id = q.get("submission_id", [""])[0]
+                try:
+                    record = self.demo_store.get(submission_id)
+                    if record["session_id"] != sid:
+                        record = None
+                except DemoFlowError:
+                    record = None
+                signed_target = f"{u.path}?submission_id={submission_id}"
+                meta = self._demo_meta(signed_target, sid, "result")
+                return self._send(
+                    render_demo_result(record, meta),
+                    sid=setck,
+                )
+            if u.path == "/demo/challenge":
+                meta = self._demo_meta(u.path, sid, "challenge")
+                return self._send(
+                    render_demo_challenge(meta),
+                    sid=setck,
+                )
+            return self._json({"error": "demo_route_only"}, 404)
+
         sid, fresh = self._sid()
         setck = sid if fresh else None
-
         if not self._delay():
             return
-
         if u.path == "/":
             lay = self.layout.make() if self.layout else None
             return self._send(
@@ -856,7 +1130,45 @@ def main():
                     help="真人训练模式：开售倒计时声音提示 + 成绩卡 + 自动重开下一轮")
     ap.add_argument("--train-interval", type=float, default=15,
                     help="训练模式下每轮间隔秒数")
+    ap.add_argument("--demo", action="store_true",
+                    help="启用 localhost-only 高保真作业演示")
+    ap.add_argument("--demo-run-id", default="",
+                    help="Dashboard 为本轮生成的公开 run id")
+    ap.add_argument("--ready-fd", type=int, default=-1,
+                    help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    demo_capability = os.environ.get(CAPABILITY_ENV, "")
+    demo_signing_key = os.environ.get(SIGNING_KEY_ENV, "")
+    if args.demo:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", args.demo_run_id):
+            ap.error("--demo-run-id 必须是 8-128 位安全字符")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", demo_capability):
+            ap.error(
+                f"{CAPABILITY_ENV} 必须是 43-128 位高熵安全字符"
+            )
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", demo_signing_key):
+            ap.error(
+                f"{SIGNING_KEY_ENV} 必须是 43-128 位高熵安全字符"
+            )
+        if hmac.compare_digest(demo_capability, demo_signing_key):
+            ap.error("请求 capability 与页面 signing key 必须不同")
+        incompatible = (
+            args.realistic
+            or args.risk_control
+            or args.fingerprint
+            or args.queue
+            or args.randomize_ui
+            or args.crowd > 0
+            or args.train
+        )
+        if incompatible:
+            ap.error("--demo 不能与 realistic/risk/queue/crowd/train 组合")
+        args.risk_control = False
+        args.fingerprint = False
+        args.queue = False
+        args.crowd = 0
+        args.randomize_ui = False
 
     if args.realistic:
         args.risk_control = True
@@ -899,8 +1211,20 @@ def main():
     Handler.state = state
     Handler.net = Network(args.net_delay, args.net_jitter, args.net_loss, args.net_surge)
     Handler.layout = Layout(on=args.randomize_ui)
+    Handler.demo = args.demo
+    Handler.demo_run_id = args.demo_run_id
+    Handler.demo_capability = demo_capability
+    Handler.demo_signing_key = demo_signing_key
+    Handler.demo_store = DemoSubmissionStore(ttl_seconds=120)
+    Handler.demo_sessions = {}
+    Handler.demo_session_lock = threading.Lock()
     stop = threading.Event()
-    threading.Thread(target=releaser_loop, args=(state, stop), daemon=True).start()
+    if not args.demo:
+        threading.Thread(
+            target=releaser_loop,
+            args=(state, stop),
+            daemon=True,
+        ).start()
     if args.train:
         threading.Thread(
             target=trainer_loop, daemon=True,
@@ -908,8 +1232,18 @@ def main():
                   args.train_interval, args.open_in)).start()
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    actual_port = srv.server_address[1]
+    Handler.demo_origin = f"http://127.0.0.1:{actual_port}"
+    if args.ready_fd >= 0:
+        try:
+            os.write(
+                args.ready_fd,
+                json.dumps({"origin": Handler.demo_origin}).encode("utf-8"),
+            )
+        finally:
+            os.close(args.ready_fd)
     snap = state.snapshot()
-    print(f"靶场已启动: http://127.0.0.1:{args.port}")
+    print(f"靶场已启动: http://127.0.0.1:{actual_port}")
     print(f"库存: {ateach(snap)}  |  {args.open_in}s 后开售  |  付款超时 {args.pay_timeout}s")
     print(f"行为风控: {'开' if args.risk_control else '关'}   "
           f"设备指纹: {'开' if args.fingerprint else '关'}   "
